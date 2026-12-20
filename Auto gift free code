@@ -1,0 +1,793 @@
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+local LOG_FILE = "feral_autogift_log.txt"
+local SPEED, CLIMB_RATE = 72, 60
+local SPEED_MIN, SPEED_MAX = 40, 120
+local CATCH_R, CHASE_MAX, BITE_RANGE, BITE_GAP = 2, 45, 6, 0.05
+local WATER_EXTRA = 1.5
+local SKIP_FOLDERS = { "FeralFoliage", "FeralNPCs", "FeralMice", "FeralAmberChunks", "FeralHomes", "FeralBonesLive", "FeralXmasGifts" }
+local GOLD, PINK = Color3.fromRGB(255, 208, 96), Color3.fromRGB(230, 110, 170)
+
+local G = getgenv and getgenv() or _G
+if G.TRAAGIC_AUTOGIFT_STOP then pcall(G.TRAAGIC_AUTOGIFT_STOP) end
+
+local alive, ON, ESP_ON, WATER_ON = true, false, false, false
+local state = "apagado"
+local lines, T0 = {}, os.clock()
+local popAt, caughtAt = 0, 0
+local stats = { pops = 0, caught = 0, reverts = 0, chases = 0, noPop = 0, bites = 0 }
+local lastBox = nil
+local revertStreak, pauseUntil, wasOn = 0, 0, false
+local curTarget = "-"
+local Gui, ESPGui, ESPFolder = nil, nil, nil
+local conns = {}
+local Actions
+local CombatCfg, SpeciesMod, SafeTimeFn
+
+local function log(s)
+	lines[#lines + 1] = string.format("[%7.1f] %s", os.clock() - T0, s)
+	if #lines > 800 then table.remove(lines, 1) end
+end
+
+local function flush()
+	pcall(writefile, LOG_FILE, table.concat(lines, "\n"))
+end
+
+local function isnum(v)
+	return type(v) == "number" and v == v and math.abs(v) < 1e12
+end
+
+local function sane(p)
+	return typeof(p) == "Vector3" and p.X == p.X and p.Y == p.Y and p.Z == p.Z and math.abs(p.X) < 20000 and math.abs(p.Y) < 5000 and math.abs(p.Z) < 20000
+end
+
+local function active()
+	return ON and alive
+end
+
+local function hum_root()
+	local c = LocalPlayer.Character
+	return c, c and c:FindFirstChild("HumanoidRootPart"), c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function fwmod(name)
+	local f = RS:FindFirstChild("FeralWorld")
+	local m = f and f:FindFirstChild(name)
+	if m and m:IsA("ModuleScript") then
+		local ok, t = pcall(require, m)
+		if ok then return t end
+	end
+	return nil
+end
+
+task.spawn(function()
+	for _ = 1, 40 do
+		CombatCfg = CombatCfg or fwmod("CombatConfig")
+		SpeciesMod = SpeciesMod or fwmod("Species")
+		SafeTimeFn = SafeTimeFn or fwmod("SafeTime")
+		if CombatCfg and SpeciesMod and SafeTimeFn then break end
+		task.wait(0.5)
+	end
+	log("modulos | CombatConfig=" .. tostring(CombatCfg ~= nil) .. " Species=" .. tostring(SpeciesMod ~= nil) .. " SafeTime=" .. tostring(SafeTimeFn ~= nil))
+end)
+
+task.spawn(function()
+	Actions = RS:WaitForChild("WolfActions", 20)
+end)
+
+task.spawn(function()
+	local r = RS:WaitForChild("FeralXmasGift", 30)
+	if not (r and r:IsA("RemoteEvent")) then
+		log("no encuentro el remoto FeralXmasGift")
+		return
+	end
+	r.OnClientEvent:Connect(function(kind, d)
+		if kind == "pop" then
+			popAt = os.clock()
+			stats.pops = stats.pops + 1
+			log("evento pop")
+		elseif kind == "caught" then
+			caughtAt = os.clock()
+			stats.caught = stats.caught + 1
+			local n = type(d) == "table" and tostring(d.n) or "?"
+			log("evento caught | n=" .. n .. " | atributo FeralXmasGifts=" .. tostring(LocalPlayer:GetAttribute("FeralXmasGifts")))
+			flush()
+		end
+	end)
+end)
+
+local function make_params(c)
+	local skip = { c }
+	for _, fname in ipairs(SKIP_FOLDERS) do
+		local f = workspace:FindFirstChild(fname)
+		if f then skip[#skip + 1] = f end
+	end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then skip[#skip + 1] = p.Character end
+	end
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = skip
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	return params
+end
+
+local function height_offset(params, root)
+	local p = root.Position
+	local g = workspace:Raycast(Vector3.new(p.X, p.Y + 12, p.Z), Vector3.new(0, -70, 0), params)
+	local d = g and (p.Y - g.Position.Y) or nil
+	return (d and d > 0.5 and d < 15) and d or 3
+end
+
+local function new_mv(c, root)
+	local params = make_params(c)
+	return { params = params, offset = height_offset(params, root), lastY = root.Position.Y, pos = root.Position }
+end
+
+local function advance(root, goal, speed, dt, mv, stop)
+	local pos = mv.pos
+	local to = Vector3.new(goal.X - pos.X, 0, goal.Z - pos.Z)
+	local dist = to.Magnitude
+	if dist < 0.05 then return pos, "ok" end
+	local use = to / dist
+	local step = math.min(speed * dt, math.max(dist - (stop or 0), 0))
+	local nx, nz = pos.X + use.X * step, pos.Z + use.Z * step
+	local gh = workspace:Raycast(Vector3.new(nx, mv.lastY + 80, nz), Vector3.new(0, -400, 0), mv.params)
+	local wantY = gh and (gh.Position.Y + mv.offset) or mv.lastY
+	local allowed = CLIMB_RATE * dt
+	local need = wantY - mv.lastY
+	if need > allowed then
+		step = step * (allowed / need)
+		nx, nz = pos.X + use.X * step, pos.Z + use.Z * step
+		mv.lastY = mv.lastY + allowed
+	else
+		mv.lastY = wantY
+	end
+	local np = Vector3.new(nx, mv.lastY, nz)
+	mv.pos = np
+	root.CFrame = CFrame.new(np) * root.CFrame.Rotation
+	root.AssemblyLinearVelocity = Vector3.new(use.X * speed, 0, use.Z * speed)
+	return np, "ok"
+end
+
+local function travel(target, stopFn)
+	local c, root, hum = hum_root()
+	if not (root and hum) or hum.Health <= 0 then return "SIN PERSONAJE" end
+	local mv = new_mv(c, root)
+	local points = { target }
+	local lastReq, cur = 0, root.Position
+	local result = "OK"
+	for _, wp in ipairs(points) do
+		while true do
+			if not active() or not root.Parent then
+				result = "CANCELADO"
+				break
+			end
+			if stopFn and stopFn() then
+				result = "STOP"
+				break
+			end
+			if (root.Position - cur).Magnitude > 40 then
+				result = "DEVUELTO"
+				break
+			end
+			local rp = root.Position
+			local flat = Vector3.new(wp.X - rp.X, 0, wp.Z - rp.Z)
+			if flat.Magnitude < 3 then break end
+			local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
+			local np = advance(root, wp, SPEED, dt, mv)
+			cur = np
+			local now = os.clock()
+			if now - lastReq > 1 then
+				lastReq = now
+				local ahead = np + flat.Unit * 200
+				task.spawn(function()
+					pcall(function() LocalPlayer:RequestStreamAroundAsync(Vector3.new(ahead.X, np.Y, ahead.Z)) end)
+				end)
+			end
+		end
+		if result ~= "OK" then break end
+	end
+	pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
+	return result
+end
+
+local function can_bite(char)
+	if not (SafeTimeFn and Actions and CombatCfg) then return false end
+	for _, a in ipairs({ "FeralTumbleAt", "FeralPinned", "FeralVenomDown", "WolfRest", "FeralKingsAt", "FeralCrushAt" }) do
+		if char:GetAttribute(a) then return false end
+	end
+	return char:FindFirstChild("FeralClamp") == nil
+end
+
+local function do_bite(char, target)
+	local t = SafeTimeFn()
+	Actions:FireServer("Bite", t)
+	char:SetAttribute("WolfBiteAt", t)
+	if CombatCfg.CLAIM then
+		local okd, dl = pcall(function() return CombatCfg.hitDelay and CombatCfg.hitDelay(char) end)
+		local delay = (okd and isnum(dl) and dl) or CombatCfg.HIT_DELAY or 0.27
+		task.delay(delay, function()
+			if target.Parent and char.Parent then Actions:FireServer("BiteHit", { t = t, m = target }) end
+		end)
+	end
+	stats.bites = stats.bites + 1
+end
+
+local function list_hares()
+	local out = {}
+	local f = workspace:FindFirstChild("FeralMice")
+	if not f then return out end
+	for _, m in ipairs(f:GetChildren()) do
+		if m:IsA("Model") and (m:GetAttribute("FeralGiftHare") or m.Name == "GiftHare") then
+			local hum = m:FindFirstChildOfClass("Humanoid")
+			local root = m:FindFirstChild("HumanoidRootPart")
+			if root and not (hum and hum.Health <= 0) and not m:GetAttribute("FeralDead") then
+				out[#out + 1] = { inst = m, root = root, pos = root.Position }
+			end
+		end
+	end
+	return out
+end
+
+local function list_boxes()
+	local out = {}
+	local f = workspace:FindFirstChild("FeralXmasGifts")
+	if not f then return out end
+	for _, m in ipairs(f:GetChildren()) do
+		if m:IsA("Model") then
+			local ok, p = pcall(function() return m:GetPivot().Position end)
+			if ok and sane(p) then out[#out + 1] = { inst = m, pos = p } end
+		end
+	end
+	return out
+end
+
+local function chase(m)
+	stats.chases = stats.chases + 1
+	local startAt = os.clock()
+	local lastReq, expected, closeSince, lastBite = 0, nil, nil, 0
+	local lastDiag, diagPos, minDist = startAt, nil, math.huge
+	local c0, r0 = hum_root()
+	if not r0 then return "sin personaje" end
+	local mv = new_mv(c0, r0)
+	state = "persiguiendo liebre"
+	log(string.format("persecucion | inicio | velocidad %d", SPEED))
+	while active() and os.clock() - startAt < CHASE_MAX do
+		local c, root, hum = hum_root()
+		if not (root and hum) or hum.Health <= 0 then return "sin personaje" end
+		if caughtAt >= startAt then return "caught" end
+		if not m.Parent then return "gone" end
+		local hroot = m:FindFirstChild("HumanoidRootPart")
+		if not hroot then return "gone" end
+		local hp = hroot.Position
+		local flat = Vector3.new(hp.X - root.Position.X, 0, hp.Z - root.Position.Z)
+		local dist = flat.Magnitude
+		if dist < minDist then minDist = dist end
+		if expected and (root.Position - expected).Magnitude > 40 then
+			log(string.format("persecucion | DEVUELTO | dist %.1f", dist))
+			return "reverted"
+		end
+		local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
+		local now = os.clock()
+		if dist <= CATCH_R * 2 then
+			closeSince = closeSince or now
+		else
+			closeSince = nil
+		end
+		local overlap = closeSince ~= nil and now - closeSince > 2.5
+		local thr = overlap and 0.4 or CATCH_R
+		if now - lastDiag >= 0.5 then
+			local hs = diagPos and (hp - diagPos).Magnitude / (now - lastDiag) or 0
+			log(string.format("persecucion | dist %.1f | liebre %.0f st/s | mordidas %d | %s", dist, hs, stats.bites, overlap and "encima" or "cerca"))
+			lastDiag, diagPos = now, hp
+		end
+		if now - lastReq > 1 then
+			lastReq = now
+			task.spawn(function()
+				pcall(function() LocalPlayer:RequestStreamAroundAsync(hp) end)
+			end)
+		end
+		if dist > thr then
+			expected = advance(root, hp, SPEED, dt, mv, thr * 0.5)
+		else
+			expected = root.Position
+			mv.pos = root.Position
+		end
+		if dist <= BITE_RANGE and now - lastBite >= BITE_GAP and can_bite(c) then
+			pcall(function()
+				local look = root.CFrame.LookVector
+				local to = Vector3.new(hp.X - root.Position.X, 0, hp.Z - root.Position.Z)
+				if to.Magnitude > 0.01 and Vector3.new(look.X, 0, look.Z).Unit:Dot(to.Unit) < 0.9 then
+					root.CFrame = CFrame.lookAt(root.Position, Vector3.new(hp.X, root.Position.Y, hp.Z))
+				end
+			end)
+			if pcall(do_bite, c, m) then lastBite = now end
+		end
+	end
+	log(string.format("persecucion | tiempo agotado, distancia minima %.1f", minDist))
+	return "timeout"
+end
+
+local function visit_box(b, dist)
+	state = string.format("yendo a la caja (%.0f studs)", dist)
+	local t0 = os.clock()
+	log(string.format("caja | voy a %.0f, %.0f, %.0f a %.0f studs", b.pos.X, b.pos.Y, b.pos.Z, dist))
+	local res = travel(b.pos, function() return popAt >= t0 end)
+	if res == "CANCELADO" or res == "SIN PERSONAJE" then return end
+	if res == "DEVUELTO" then
+		stats.reverts = stats.reverts + 1
+		revertStreak = revertStreak + 1
+		log("caja | DEVUELTO a " .. SPEED .. " studs/s")
+		if revertStreak >= 3 then
+			pauseUntil = os.clock() + 20
+			revertStreak = 0
+			log("caja | 3 devueltos seguidos, pausa de 20 s")
+		end
+		task.wait(0.5)
+		return
+	end
+	revertStreak = 0
+	if res == "OK" then
+		state = "esperando que la caja salte"
+		local w0 = os.clock()
+		while active() and os.clock() - w0 < 5 and popAt < t0 do task.wait(0.1) end
+	end
+	lastBox = b.inst
+	if popAt >= t0 then
+		log("caja | hizo pop")
+	else
+		stats.noPop = stats.noPop + 1
+		log("caja | llegue y no hubo pop")
+	end
+	flush()
+end
+
+local function flat_dist(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function pick_target(root)
+	local now = os.clock()
+	local best, bd, bk = nil, math.huge, nil
+	for _, h in ipairs(list_hares()) do
+		local d = flat_dist(h.pos, root.Position)
+		if d < bd then best, bd, bk = h, d, "hare" end
+	end
+	local boxes = list_boxes()
+	for _, b in ipairs(boxes) do
+		if not (b.inst == lastBox and #boxes > 1) then
+			local d = flat_dist(b.pos, root.Position)
+			if d < bd then best, bd, bk = b, d, "box" end
+		end
+	end
+	return best, bd, bk
+end
+
+local PATROL = {
+	Vector3.new(-1270, 184, 537), Vector3.new(-695, 84, -503), Vector3.new(1114, 227, -715), Vector3.new(892, 23, 2037),
+	Vector3.new(-954, 21, 2109), Vector3.new(1244, 225, -679), Vector3.new(1388, 417, -823), Vector3.new(895, 20, 2186),
+	Vector3.new(981, 103, -185), Vector3.new(683, 24, 1849), Vector3.new(-836, 235, -970),
+}
+local patrolSeen = {}
+
+local function patrol(root)
+	local best, bd = nil, math.huge
+	for i, p in ipairs(PATROL) do
+		if not patrolSeen[i] then
+			local d = flat_dist(p, root.Position)
+			if d < bd then best, bd = i, d end
+		end
+	end
+	if not best then
+		patrolSeen = {}
+		task.wait(1)
+		return
+	end
+	state = "recorriendo el mapa buscando regalos"
+	curTarget = string.format("punto %d a %.0f studs", best, bd)
+	log(string.format("mapa | sin regalos detectados, voy al punto %d a %.0f studs", best, bd))
+	local res = travel(PATROL[best], function() return #list_boxes() > 0 or #list_hares() > 0 end)
+	if res == "DEVUELTO" then
+		stats.reverts = stats.reverts + 1
+		task.wait(0.5)
+	end
+	patrolSeen[best] = true
+end
+
+local function step()
+	if not ON then
+		if wasOn then
+			wasOn = false
+			log("Auto Gift OFF")
+			flush()
+		end
+		state = "apagado"
+		curTarget = "-"
+		return
+	end
+	if not wasOn then
+		wasOn = true
+		revertStreak, pauseUntil = 0, 0
+		log("Auto Gift ON")
+	end
+	local _, root, hum = hum_root()
+	if not (root and hum) or hum.Health <= 0 then
+		state = "esperando personaje"
+		return
+	end
+	if os.clock() < pauseUntil then
+		state = "pausa (el servidor te devuelve)"
+		return
+	end
+	local target, d, kind = pick_target(root)
+	if not target then
+		patrol(root)
+		return
+	end
+	if kind == "hare" then
+		curTarget = string.format("liebre a %.0f studs", d)
+		local res = chase(target.inst)
+		pcall(function()
+			local _, r = hum_root()
+			if r then r.AssemblyLinearVelocity = Vector3.zero end
+		end)
+		log("persecucion | fin: " .. res .. " | mordidas " .. stats.bites)
+		if res == "reverted" then
+			stats.reverts = stats.reverts + 1
+			revertStreak = revertStreak + 1
+			if revertStreak >= 3 then
+				pauseUntil = os.clock() + 20
+				revertStreak = 0
+				log("persecucion | 3 devueltos seguidos, pausa de 20 s")
+			end
+		else
+			revertStreak = 0
+		end
+		flush()
+	else
+		curTarget = string.format("caja a %.0f studs", d)
+		visit_box(target, d)
+	end
+end
+
+task.spawn(function()
+	while alive do
+		local ok, err = pcall(step)
+		if not ok then log("ERROR " .. tostring(err)) end
+		task.wait(0.2)
+	end
+end)
+
+task.spawn(function()
+	while alive do
+		task.wait(5)
+		flush()
+	end
+end)
+
+local hlPool, labelPool, espEnts, lastGather = {}, {}, {}, 0
+
+local function gather_esp()
+	local ents = {}
+	if ESP_ON then
+		local _, root = hum_root()
+		local cam = workspace.CurrentCamera
+		local origin = root and root.Position or (cam and cam.CFrame.Position) or Vector3.zero
+		local now = os.clock()
+		for _, b in ipairs(list_boxes()) do
+			ents[#ents + 1] = { m = b.inst, pos = b.pos, kind = "box", d = (b.pos - origin).Magnitude }
+		end
+		for _, h in ipairs(list_hares()) do
+			ents[#ents + 1] = { m = h.inst, root = h.root, pos = h.pos, kind = "hare", d = (h.pos - origin).Magnitude }
+		end
+		table.sort(ents, function(a, b) return a.d < b.d end)
+		for i = #ents, 31, -1 do ents[i] = nil end
+	end
+	espEnts = ents
+	local used = 0
+	for _, e in ipairs(ents) do
+		if used < 20 and ESPFolder then
+			used = used + 1
+			local h = hlPool[used]
+			if not h then
+				h = Instance.new("Highlight")
+				h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				h.FillTransparency = 1
+				h.OutlineTransparency = 0
+				h.Parent = ESPFolder
+				hlPool[used] = h
+			end
+			local col = e.kind == "box" and GOLD or PINK
+			if h.Adornee ~= e.m then h.Adornee = e.m end
+			h.OutlineColor = col
+			h.FillColor = col
+			h.Enabled = true
+		end
+	end
+	for i = used + 1, #hlPool do
+		hlPool[i].Enabled = false
+	end
+end
+
+local espAcc = 0
+local function esp_step(dt)
+	if not alive then return end
+	espAcc = espAcc + dt
+	if espAcc < 0.033 then return end
+	espAcc = 0
+	local cam = workspace.CurrentCamera
+	if not cam or not ESPGui then return end
+	local now = os.clock()
+	if now - lastGather >= 0.25 then
+		lastGather = now
+		pcall(gather_esp)
+	end
+	local usedL = 0
+	for _, e in ipairs(espEnts) do
+		if e.root and e.root.Parent then e.pos = e.root.Position end
+		local v = cam:WorldToViewportPoint(e.pos + Vector3.new(0, 3, 0))
+		if v.Z > 0 then
+			usedL = usedL + 1
+			local l = labelPool[usedL]
+			if not l then
+				l = Instance.new("TextLabel")
+				l.Size = UDim2.fromOffset(200, 20)
+				l.AnchorPoint = Vector2.new(0.5, 1)
+				l.BackgroundTransparency = 1
+				l.Font = Enum.Font.GothamBlack
+				l.TextSize = 13
+				l.TextStrokeTransparency = 0.3
+				l.Parent = ESPGui
+				labelPool[usedL] = l
+			end
+			local txt = (e.kind == "box" and "Regalo" or "Regalo liebre") .. " [" .. math.floor(e.d) .. "m]"
+			if l.Text ~= txt then l.Text = txt end
+			l.TextColor3 = e.kind == "box" and GOLD or PINK
+			l.Position = UDim2.fromOffset(v.X, v.Y)
+			l.Visible = true
+		end
+	end
+	for i = usedL + 1, #labelPool do
+		if labelPool[i].Visible then labelPool[i].Visible = false end
+	end
+end
+
+local function init_waterwalk()
+	local Terrain = workspace.Terrain
+	local PAD_SIZE, PAD_H = 24, 4
+	local pad = nil
+	local surfY, acc = nil, 0
+	local function water_surface(pos)
+		local ok, mats, occ, region = pcall(function()
+			local r = Region3.new(Vector3.new(pos.X - 4, pos.Y - 20, pos.Z - 4), Vector3.new(pos.X + 4, pos.Y + 12, pos.Z + 4)):ExpandToGrid(4)
+			local m, o = Terrain:ReadVoxels(r, 4)
+			return m, o, r
+		end)
+		if not ok or not mats then return nil end
+		local size = mats.Size
+		local origin = region.CFrame.Position - region.Size / 2
+		local ix = math.clamp(math.floor((pos.X - origin.X) / 4) + 1, 1, size.X)
+		local iz = math.clamp(math.floor((pos.Z - origin.Z) / 4) + 1, 1, size.Z)
+		for iy = size.Y, 1, -1 do
+			if mats[ix][iy][iz] == Enum.Material.Water and occ[ix][iy][iz] > 0 then
+				return origin.Y + (iy - 1) * 4 + occ[ix][iy][iz] * 4
+			end
+		end
+		return nil
+	end
+	local function make_pad()
+		local p = Instance.new("Part")
+		p.Name = "GD_WaterPad"
+		p.Size = Vector3.new(PAD_SIZE, PAD_H, PAD_SIZE)
+		p.Anchored = true
+		p.CanCollide = true
+		p.CanTouch = false
+		p.Transparency = 1
+		p.Material = Enum.Material.Neon
+		p.Color = Color3.fromRGB(90, 190, 255)
+		p.Position = Vector3.new(0, -5000, 0)
+		p.Parent = workspace
+		return p
+	end
+	conns[#conns + 1] = RunService.Heartbeat:Connect(function(dt)
+		if not (alive and WATER_ON) then
+			if pad then
+				pcall(function() pad:Destroy() end)
+				pad = nil
+			end
+			surfY = nil
+			return
+		end
+		pcall(function()
+			local c = LocalPlayer.Character
+			local root = c and c:FindFirstChild("HumanoidRootPart")
+			if not root then return end
+			if not (pad and pad.Parent) then pad = make_pad() end
+			local pos = root.Position
+			acc = acc + dt
+			if acc >= 0.1 then
+				acc = 0
+				surfY = water_surface(pos - Vector3.new(0, 3, 0))
+			end
+			if surfY then
+				pad.Position = Vector3.new(pos.X, surfY + math.clamp(WATER_EXTRA, 0, 3) - PAD_H / 2, pos.Z)
+				pad.Transparency = 0.6
+			else
+				pad.Transparency = 1
+				pad.Position = Vector3.new(0, -5000, 0)
+			end
+		end)
+	end)
+end
+
+local function get_parent()
+	local ok, ui = pcall(function() return gethui and gethui() end)
+	if ok and ui then return ui end
+	local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+	if ok2 and cg then return cg end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function build_ui()
+	local parent = get_parent()
+	ESPFolder = Instance.new("Folder")
+	ESPFolder.Name = "GD_GiftFolder"
+	ESPFolder.Parent = parent
+	ESPGui = Instance.new("ScreenGui")
+	ESPGui.Name = "GD_GiftESP"
+	ESPGui.ResetOnSpawn = false
+	ESPGui.IgnoreGuiInset = true
+	ESPGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	ESPGui.Parent = parent
+	Gui = Instance.new("ScreenGui")
+	Gui.Name = "GD_AutoGiftTest"
+	Gui.ResetOnSpawn = false
+	Gui.IgnoreGuiInset = true
+	Gui.DisplayOrder = 61
+	Gui.Parent = parent
+	local function mk(cls, props, par)
+		local o = Instance.new(cls)
+		for k, v in pairs(props) do o[k] = v end
+		o.Parent = par
+		return o
+	end
+	local function round(o, r) mk("UICorner", { CornerRadius = UDim.new(0, r) }, o) end
+	local accent = Color3.fromRGB(90, 198, 253)
+	local dark = Color3.fromRGB(16, 20, 25)
+	local off = Color3.fromRGB(28, 34, 44)
+	local Panel = mk("Frame", { Size = UDim2.fromOffset(400, 312), Position = UDim2.fromOffset(72, 16), BackgroundColor3 = dark, BorderSizePixel = 0, Active = true }, Gui)
+	round(Panel, 12)
+	mk("UIStroke", { Color = accent, Thickness = 1 }, Panel)
+	local Title = mk("TextLabel", { Size = UDim2.new(1, -16, 0, 28), Position = UDim2.fromOffset(10, 2), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = accent, Text = "Traagic Engine | Auto Gift (prueba)", Active = true }, Panel)
+	local Status = mk("TextLabel", { Size = UDim2.new(1, -20, 0, 86), Position = UDim2.fromOffset(10, 30), BackgroundTransparency = 1, Font = Enum.Font.Code, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, TextColor3 = Color3.fromRGB(242, 244, 245), Text = "" }, Panel)
+	local Icon = mk("TextButton", { Size = UDim2.fromOffset(46, 46), Position = UDim2.fromOffset(14, 130), BackgroundColor3 = dark, Text = "AG", Font = Enum.Font.GothamBold, TextSize = 18, TextColor3 = accent, AutoButtonColor = false, ZIndex = 5 }, Gui)
+	round(Icon, 14)
+	mk("UIStroke", { Color = accent, Thickness = 2 }, Icon)
+	local function is_press(i)
+		return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+	end
+	local function is_move(i)
+		return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch
+	end
+	local function draggable(handle, target, onTap)
+		local drag, moved, start, orig = false, false, nil, nil
+		handle.InputBegan:Connect(function(i)
+			if is_press(i) then
+				drag, moved, start, orig = true, false, i.Position, target.Position
+			end
+		end)
+		UIS.InputChanged:Connect(function(i)
+			if drag and is_move(i) then
+				local d = i.Position - start
+				if d.Magnitude > 6 then moved = true end
+				if moved then target.Position = UDim2.fromOffset(orig.X.Offset + d.X, orig.Y.Offset + d.Y) end
+			end
+		end)
+		UIS.InputEnded:Connect(function(i)
+			if drag and is_press(i) then
+				drag = false
+				if not moved and onTap then onTap() end
+			end
+		end)
+	end
+	draggable(Title, Panel)
+	draggable(Icon, Icon, function() Panel.Visible = not Panel.Visible end)
+	local function btn(txt, x, y, w, cb)
+		local b = mk("TextButton", { Size = UDim2.fromOffset(w, 40), Position = UDim2.fromOffset(x, y), BackgroundColor3 = off, Text = txt, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.fromRGB(242, 244, 245), AutoButtonColor = false, TextWrapped = true }, Panel)
+		round(b, 10)
+		b.MouseButton1Click:Connect(function()
+			cb(b)
+		end)
+		return b
+	end
+	local function tog(label, x, y, w, set)
+		local on = false
+		btn(label .. ": OFF", x, y, w, function(self)
+			on = not on
+			set(on)
+			self.Text = label .. (on and ": ON" or ": OFF")
+			self.BackgroundColor3 = on and accent or off
+			self.TextColor3 = on and Color3.fromRGB(12, 14, 18) or Color3.fromRGB(242, 244, 245)
+		end)
+	end
+	tog("Auto Gift", 10, 122, 380, function(v) ON = v end)
+	tog("ESP Regalos", 10, 168, 185, function(v) ESP_ON = v end)
+	tog("Caminar en el agua", 205, 168, 185, function(v) WATER_ON = v end)
+	local note = ""
+	btn("Copiar log", 10, 214, 185, function()
+		note = pcall(setclipboard, table.concat(lines, "\n")) and "log copiado" or "setclipboard no existe"
+	end)
+	btn("Guardar log", 205, 214, 185, function()
+		flush()
+		note = "guardado en " .. LOG_FILE
+	end)
+	local track = mk("Frame", { Size = UDim2.fromOffset(288, 40), Position = UDim2.fromOffset(56, 260), BackgroundColor3 = off, BorderSizePixel = 0, ClipsDescendants = true, Active = true }, Panel)
+	round(track, 10)
+	local speedFill = mk("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = accent, BackgroundTransparency = 0.5, BorderSizePixel = 0 }, track)
+	local speedLabel = mk("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.fromRGB(242, 244, 245), Text = "" }, track)
+	local function set_speed(v)
+		SPEED = math.clamp(math.floor(v + 0.5), SPEED_MIN, SPEED_MAX)
+		speedFill.Size = UDim2.new((SPEED - SPEED_MIN) / (SPEED_MAX - SPEED_MIN), 0, 1, 0)
+		speedLabel.Text = "Velocidad: " .. SPEED
+	end
+	local function from_input(i)
+		local f = math.clamp((i.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+		set_speed(SPEED_MIN + f * (SPEED_MAX - SPEED_MIN))
+	end
+	local sliding = false
+	track.InputBegan:Connect(function(i)
+		if is_press(i) then
+			sliding = true
+			from_input(i)
+		end
+	end)
+	UIS.InputChanged:Connect(function(i)
+		if sliding and is_move(i) then from_input(i) end
+	end)
+	UIS.InputEnded:Connect(function(i)
+		if sliding and is_press(i) then
+			sliding = false
+			log("velocidad | " .. SPEED)
+		end
+	end)
+	btn("-", 10, 260, 40, function()
+		set_speed(SPEED - 1)
+		log("velocidad | " .. SPEED)
+	end)
+	btn("+", 350, 260, 40, function()
+		set_speed(SPEED + 1)
+		log("velocidad | " .. SPEED)
+	end)
+	set_speed(SPEED)
+	task.spawn(function()
+		while alive and Gui and Gui.Parent do
+			pcall(function()
+				local boxes = list_boxes()
+				Status.Text = string.format("Estado: %s\nObjetivo: %s\nCajas: %d | regalos: %s\npops %d | atrapados %d | sin pop %d\ndevueltos %d | mordidas %d | %s",
+					state, curTarget, #boxes, tostring(LocalPlayer:GetAttribute("FeralXmasGifts") or "?"),
+					stats.pops, stats.caught, stats.noPop, stats.reverts, stats.bites, note)
+			end)
+			task.wait(0.5)
+		end
+	end)
+end
+
+G.TRAAGIC_AUTOGIFT_STOP = function()
+	alive, ON, ESP_ON, WATER_ON = false, false, false, false
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	if Gui then pcall(function() Gui:Destroy() end) end
+	if ESPGui then pcall(function() ESPGui:Destroy() end) end
+	if ESPFolder then pcall(function() ESPFolder:Destroy() end) end
+end
+
+local ok_ui, err_ui = pcall(build_ui)
+if not ok_ui then warn("[Traagic Auto Gift] UI error: " .. tostring(err_ui)) end
+conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
+	pcall(esp_step, dt)
+end)
+pcall(init_waterwalk)
+log("inicio | PlaceId " .. tostring(game.PlaceId))
